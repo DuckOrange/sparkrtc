@@ -35,6 +35,7 @@
 #include "modules/rtp_rtcp/source/rtp_sender_video.h"
 #include "modules/rtp_rtcp/source/video_fec_generator.h"
 #include "rtc_base/arraysize.h"
+#include "rtc_base/helpers.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/rate_limiter.h"
 #include "rtc_base/strings/string_builder.h"
@@ -128,6 +129,13 @@ class RtpSenderTest : public ::testing::Test {
                         clock_) {}
 
   void SetUp() override { SetUpRtpSender(true, false, nullptr); }
+
+  void TearDown() override {
+    rtc::SetEnableDeadlineAwareRtx(false);
+    rtc::SetTargetLatencyMs(180);
+    rtc::SetLateRtxGuardMs(20);
+    rtc::SetImportantPacketExtraSlackMs(40);
+  }
 
   void SetUpRtpSender(bool populate_network2,
                       bool always_send_mid_and_rid,
@@ -244,6 +252,15 @@ class RtpSenderTest : public ::testing::Test {
 
   // The following are helpers for configuring the RTPSender. They must be
   // called before sending any packets.
+
+  void ConfigureDeadlineAwareRtx(int target_latency_ms,
+                                 int late_rtx_guard_ms,
+                                 int important_packet_extra_slack_ms) {
+    rtc::SetEnableDeadlineAwareRtx(true);
+    rtc::SetTargetLatencyMs(target_latency_ms);
+    rtc::SetLateRtxGuardMs(late_rtx_guard_ms);
+    rtc::SetImportantPacketExtraSlackMs(important_packet_extra_slack_ms);
+  }
 
   // Enable the retransmission stream with sizable packet storage.
   void EnableRtx() {
@@ -1270,6 +1287,75 @@ TEST_F(RtpSenderTest, SetsCaptureTimeOnRtxRetransmissions) {
               EnqueuePackets(ElementsAre(Pointee(
                   Property(&RtpPacketToSend::capture_time, start_time)))));
   EXPECT_GT(rtp_sender_->ReSendPacket(kSeqNum), 0);
+}
+
+TEST_F(RtpSenderTest,
+       DeadlineAwareRtxSuppressesLateNonImportantPacketsOnlyAfterRepeatedNack) {
+  ConfigureDeadlineAwareRtx(/*target_latency_ms=*/120,
+                            /*late_rtx_guard_ms=*/20,
+                            /*important_packet_extra_slack_ms=*/40);
+  EnableRtx();
+
+  const Timestamp capture_time = clock_->CurrentTime();
+  std::unique_ptr<RtpPacketToSend> packet =
+      BuildRtpPacket(kPayload, /*marker_bit=*/false,
+                     /*rtp_timestamp=*/ToRtpTimestamp(capture_time),
+                     capture_time);
+  packet->set_allow_retransmission(true);
+  packet->set_first_packet_of_frame(false);
+  sequencer_->Sequence(*packet);
+  const uint16_t sequence_number = packet->SequenceNumber();
+  packet_history_->PutRtpPacket(std::move(packet), capture_time);
+
+  time_controller_.AdvanceTime(TimeDelta::Millis(130));
+  EXPECT_CALL(mock_paced_sender_, EnqueuePackets(SizeIs(1)));
+  rtp_sender_->OnReceivedNack(std::vector<uint16_t>{sequence_number},
+                              /*avg_rtt=*/40);
+
+  ::testing::Mock::VerifyAndClearExpectations(&mock_paced_sender_);
+  EXPECT_CALL(mock_paced_sender_, EnqueuePackets).Times(0);
+  time_controller_.AdvanceTime(TimeDelta::Millis(130));
+  EXPECT_LT(rtp_sender_->ReSendPacket(sequence_number), 0);
+}
+
+TEST_F(RtpSenderTest,
+       DeadlineAwareRtxAbandonsLateFrameAfterRepeatedSuppression) {
+  ConfigureDeadlineAwareRtx(/*target_latency_ms=*/120,
+                            /*late_rtx_guard_ms=*/20,
+                            /*important_packet_extra_slack_ms=*/40);
+  EnableRtx();
+
+  const Timestamp capture_time = clock_->CurrentTime();
+  const uint32_t rtp_timestamp = ToRtpTimestamp(capture_time);
+
+  std::unique_ptr<RtpPacketToSend> first_packet =
+      BuildRtpPacket(kPayload, /*marker_bit=*/false, rtp_timestamp,
+                     capture_time);
+  first_packet->set_allow_retransmission(true);
+  first_packet->set_first_packet_of_frame(false);
+  sequencer_->Sequence(*first_packet);
+  const uint16_t first_sequence_number = first_packet->SequenceNumber();
+  packet_history_->PutRtpPacket(std::move(first_packet), capture_time);
+
+  std::unique_ptr<RtpPacketToSend> second_packet =
+      BuildRtpPacket(kPayload, /*marker_bit=*/false, rtp_timestamp,
+                     capture_time);
+  second_packet->set_allow_retransmission(true);
+  second_packet->set_first_packet_of_frame(false);
+  sequencer_->Sequence(*second_packet);
+  const uint16_t second_sequence_number = second_packet->SequenceNumber();
+  packet_history_->PutRtpPacket(std::move(second_packet), capture_time);
+
+  time_controller_.AdvanceTime(TimeDelta::Millis(130));
+  EXPECT_CALL(mock_paced_sender_, EnqueuePackets(SizeIs(1)));
+  rtp_sender_->OnReceivedNack(std::vector<uint16_t>{first_sequence_number},
+                              /*avg_rtt=*/40);
+
+  ::testing::Mock::VerifyAndClearExpectations(&mock_paced_sender_);
+  EXPECT_CALL(mock_paced_sender_, EnqueuePackets).Times(0);
+  time_controller_.AdvanceTime(TimeDelta::Millis(130));
+  EXPECT_LT(rtp_sender_->ReSendPacket(first_sequence_number), 0);
+  EXPECT_LT(rtp_sender_->ReSendPacket(second_sequence_number), 0);
 }
 
 TEST_F(RtpSenderTest, IgnoresNackAfterDisablingMedia) {

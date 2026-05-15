@@ -744,7 +744,7 @@ if (is_mac) {
       "../test:rtp_test_utils",
       "//third_party/abseil-cpp/absl/memory",
       "//third_party/abseil-cpp/absl/types:optional",
-      "//rtc_tools",
+      "//rtc_tools:video_file_reader",
     ]
     if (is_mac) {
       sources += [
@@ -978,7 +978,7 @@ if (is_linux || is_chromeos || is_win) {
       "../test:rtp_test_utils",
       "//third_party/abseil-cpp/absl/memory",
       "//third_party/abseil-cpp/absl/types:optional",
-      "//rtc_tools",
+      "//rtc_tools:video_file_reader",
     ]
     if (is_win) {
       sources += [

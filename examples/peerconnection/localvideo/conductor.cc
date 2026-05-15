@@ -57,6 +57,7 @@
 #include "examples/peerconnection/localvideo/test_desktop_capturer.h"
 
 extern bool is_sender;
+extern double local_codec_choose;
 
 namespace {
 // Names used for a IceCandidate JSON object.
@@ -145,11 +146,19 @@ bool Conductor::InitializePeerConnection() {
     signaling_thread_ = rtc::Thread::CreateWithSocketServer();
     signaling_thread_->Start();
   }
-  // vpx codec
-  // ************************************
-  bool use_vpx = false;
-  // ************************************
-  if (use_vpx) {
+  bool use_builtin_video_factory = false;
+#if defined(WEBRTC_USE_H264)
+  use_builtin_video_factory = (local_codec_choose <= 1);
+#else
+  use_builtin_video_factory = true;
+#endif
+
+  RTC_LOG(LS_INFO) << "Video factory selection codec_choose="
+                   << local_codec_choose
+                   << " use_builtin_video_factory="
+                   << use_builtin_video_factory;
+
+  if (use_builtin_video_factory) {
     peer_connection_factory_ = webrtc::CreatePeerConnectionFactory(
       nullptr /* network_thread */, nullptr /* worker_thread */,
       signaling_thread_.get(), nullptr /* default_adm */,

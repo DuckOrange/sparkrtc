@@ -22,6 +22,8 @@
 #include "api/array_view.h"
 #include "api/call/transport.h"
 #include "api/field_trials_view.h"
+#include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
 #include "modules/rtp_rtcp/include/flexfec_sender.h"
 #include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
 #include "modules/rtp_rtcp/include/rtp_packet_sender.h"
@@ -156,12 +158,23 @@ class RTPSender {
   RtpState GetRtxRtpState() const RTC_LOCKS_EXCLUDED(send_mutex_);
 
  private:
+  struct FrameRetransmissionState {
+    Timestamp capture_time = Timestamp::Zero();
+    bool abandoned = false;
+    size_t suppressed_packets = 0;
+  };
+
   std::unique_ptr<RtpPacketToSend> BuildRtxPacket(
       const RtpPacketToSend& packet);
 
   bool IsFecPacket(const RtpPacketToSend& packet) const;
 
   void UpdateHeaderSizes() RTC_EXCLUSIVE_LOCKS_REQUIRED(send_mutex_);
+  void CleanupFrameRetransmissionStates(Timestamp current_capture_time)
+      RTC_NO_THREAD_SAFETY_ANALYSIS;
+  FrameRetransmissionState& GetFrameRetransmissionState(
+      uint32_t rtp_timestamp,
+      Timestamp capture_time) RTC_NO_THREAD_SAFETY_ANALYSIS;
 
   void UpdateLastPacketState(const RtpPacketToSend& packet)
       RTC_EXCLUSIVE_LOCKS_REQUIRED(send_mutex_);
@@ -205,6 +218,9 @@ class RTPSender {
   // Mapping rtx_payload_type_map_[associated] = rtx.
   std::map<int8_t, int8_t> rtx_payload_type_map_ RTC_GUARDED_BY(send_mutex_);
   bool supports_bwe_extension_ RTC_GUARDED_BY(send_mutex_);
+  TimeDelta last_avg_rtt_ RTC_GUARDED_BY(send_mutex_) = TimeDelta::Zero();
+  std::map<uint32_t, FrameRetransmissionState> frame_retransmission_states_
+      RTC_GUARDED_BY(send_mutex_);
 
   RateLimiter* const retransmission_rate_limiter_;
 };

@@ -1,10 +1,13 @@
 import os
+import shutil
 import qrcode
 import cv2
 import argparse
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import re
 import subprocess
 import signal
 import sys
@@ -12,54 +15,86 @@ import time
 import psutil
 import json
 import shlex
-import platform
 
 from concurrent.futures import ThreadPoolExecutor
 from math import log10, sqrt
 
-ffmpeg_path = "ffmpeg -nostdin"
+ffmpeg_path = shutil.which("ffmpeg") or "ffmpeg"
 fps = 30
+qr_detector = None
+qr_detector_kind = None
+DEFAULT_FORCE_FIELDTRIALS = (
+    "WebRTC-Bwe-StableBandwidthEstimate/Enabled/"
+    "WebRTC-Bwe-ProbeRateFallback/Enabled/"
+    "WebRTC-AddPacingToCongestionWindowPushback/Enabled/"
+)
 
 
-def ffmpeg_supports_libvmaf():
-    try:
-        result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-filters"],
-            capture_output=True,
-            text=True,
-            check=False,
+def get_qr_detector():
+    global qr_detector, qr_detector_kind
+    if qr_detector is not None:
+        return qr_detector, qr_detector_kind
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    detect_proto = os.path.join(base_dir, "detect.prototxt")
+    detect_model = os.path.join(base_dir, "detect.caffemodel")
+    sr_proto = os.path.join(base_dir, "sr.prototxt")
+    sr_model = os.path.join(base_dir, "sr.caffemodel")
+    model_files = [detect_proto, detect_model, sr_proto, sr_model]
+
+    if hasattr(cv2, "wechat_qrcode_WeChatQRCode") and all(
+        os.path.exists(path) for path in model_files
+    ):
+        qr_detector = cv2.wechat_qrcode_WeChatQRCode(
+            detect_proto, detect_model, sr_proto, sr_model
         )
-    except OSError:
-        return False
-    return "libvmaf" in result.stdout
+        qr_detector_kind = "wechat"
+    else:
+        qr_detector = cv2.QRCodeDetector()
+        qr_detector_kind = "opencv"
+
+    return qr_detector, qr_detector_kind
 
 
-def resolve_example_binary(root_dir, binary_name):
-    candidates = [
-        os.path.join(root_dir, "out/JetsonLocalvideo", binary_name),
-        os.path.join(root_dir, "out/Default", binary_name),
+def decode_qr_with_opencv(detector, image):
+    height, width = image.shape[:2]
+    crop_size = max(138, int(round(width * 160 / 1920)))
+    anchors = [
+        (30 / 1920, 30 / 1080),
+        (960 / 1920, 30 / 1080),
+        (1700 / 1920, 30 / 1080),
     ]
+    candidates = []
+
+    for rel_x, rel_y in anchors:
+        start_x = min(max(int(round(width * rel_x)), 0), max(width - 1, 0))
+        start_y = min(max(int(round(height * rel_y)), 0), max(height - 1, 0))
+        end_x = min(start_x + crop_size, width)
+        end_y = min(start_y + crop_size, height)
+        crop = image[start_y:end_y, start_x:end_x]
+        if crop.size == 0:
+            continue
+        candidates.append(crop)
+        candidates.append(cv2.resize(crop, None, fx=2.0, fy=2.0,
+                                     interpolation=cv2.INTER_CUBIC))
+
+    candidates.append(image)
+
     for candidate in candidates:
-        if os.path.exists(candidate):
-            return candidate
-    sys.exit(f"Error: unable to find {binary_name} in supported output directories")
+        res, _, _ = detector.detectAndDecode(candidate)
+        if res:
+            return res
+        if hasattr(detector, "detectAndDecodeMulti"):
+            try:
+                ok, decoded_info, _, _ = detector.detectAndDecodeMulti(candidate)
+                if ok:
+                    for item in decoded_info:
+                        if item:
+                            return item
+            except Exception:
+                pass
 
-
-def trim_incomplete_i420_tail(video_path, width, height):
-    frame_size = width * height * 3 // 2
-    file_size = os.path.getsize(video_path)
-    remainder = file_size % frame_size
-    if remainder == 0:
-        return file_size // frame_size
-
-    trimmed_size = file_size - remainder
-    print(
-        f"Warning: trimming {remainder} trailing bytes from {video_path} "
-        f"to keep whole I420 frames"
-    )
-    with open(video_path, 'r+b') as video_file:
-        video_file.truncate(trimmed_size)
-    return trimmed_size // frame_size
+    return None
 
 ## Generate qrcode and overlay to video
 def gen_qrcode_pic(num, data_dir):
@@ -133,12 +168,16 @@ def overlay_qrcode_to_video(cfg):
 def scan_qrcode_each(png_path, pre_send_index):
     if os.path.exists(png_path):
         image = cv2.imread(png_path)
-        detector = cv2.wechat_qrcode_WeChatQRCode('detect.prototxt','detect.caffemodel', 'sr.prototxt','sr.caffemodel')
-        res, _ = detector.detectAndDecode(image)
-        if len(res) > 0:
-            return res[0]
+        detector, detector_kind = get_qr_detector()
+        if detector_kind == "wechat":
+            res, _ = detector.detectAndDecode(image)
+            if len(res) > 0:
+                return res[0]
         else:
-            return pre_send_index
+            res = decode_qr_with_opencv(detector, image)
+            if res:
+                return res
+        return pre_send_index
     else:
         sys.exit(f"Error: {png_path} not exsist!")
 
@@ -183,42 +222,14 @@ def read_data_from_file(file, count, data_lists, seperator, strict_mode = True):
             for i in range(count):
                 data_lists[i].append(line[i])
 
-
-def extract_timestamp_pairs(log_file, marker):
-    pattern = re.compile(rf'{re.escape(marker)}:(\d+):(\d+)')
-    frame_indices = []
-    timestamps = []
-    with open(log_file, 'r') as f:
-        for line in f:
-            match = pattern.search(line)
-            if match:
-                frame_indices.append(int(match.group(1)))
-                timestamps.append(int(match.group(2)))
-    return frame_indices, timestamps
-
-
-def extract_numeric_pairs(log_file, pattern):
-    compiled = re.compile(pattern)
-    first = []
-    second = []
-    with open(log_file, 'r') as f:
-        for line in f:
-            match = compiled.search(line)
-            if match:
-                first.append(int(match.group(1)))
-                second.append(int(match.group(2)))
-    return first, second
-
 def match_rate_with_frame_index(rate_file, frame_index_file, output_file):
     rate_time = []
     rate = []
     with open(rate_file, "r") as f:
         for lines in f.readlines():
-            line = lines.strip().replace(',', ' ').split()
-            if len(line) < 2:
-                continue
-            rate_time.append(int(line[0]))
-            rate.append(int(line[1]))
+            line = lines.split(",")
+            rate_time.append(line[0])
+            rate.append(line[1])
 
     rate_current_index = 0
 
@@ -226,24 +237,19 @@ def match_rate_with_frame_index(rate_file, frame_index_file, output_file):
 
     with open(frame_index_file, "r") as f:
         for lines in f.readlines():
-            line = lines.strip().split(",")
-            if len(line) < 3:
-                continue
+            line = lines.split(",")
             frame_index = line[0]
             time = int(line[2])
 
             if rate_current_index >= len(rate_time):
-                f_output.write(str(frame_index) + ',' + str(time) + ',' + str(rate[len(rate) - 1]) + '\n')
-                continue
+                f_output.write(str(frame_index) + ',' + str(rate[len(rate) - 1]) + '\n')
 
             for i in range(rate_current_index, len(rate_time) - 1):
-                if time < rate_time[i + 1]:
+                if time < int(rate_time[i + 1]):
                     rate_current_index = i
                     # print(i, frame_index, time, rate[i], rate_time[i + 1])
                     f_output.write(str(frame_index) + ',' + str(time) + ',' + str(rate[i]) + '\n')
                     break
-            else:
-                f_output.write(str(frame_index) + ',' + str(time) + ',' + str(rate[len(rate) - 1]) + '\n')
 
     f_output.close()
 
@@ -255,19 +261,19 @@ def extract_rate_and_framesize(recv_dir):
     os.system("rm -rf " + rate_stamp_file)
     os.system("rm -rf " + frame_size_stamp_file)
 
-    rate_time, rate = extract_numeric_pairs(
-        send_log_file,
-        r'Send Statistics SetRates, stream \d+ target_bitrate (\d+).* current time: (\d+)')
-    frame_size, frame_size_time = extract_numeric_pairs(
-        send_log_file,
-        r'Send Statistics Send Frame Size: (\d+) current time: (\d+)')
+    extract_rate_command = "grep \"Send Statistics SetRates\" " + send_log_file + " | awk \'{print $13, $8}\' > " + rate_stamp_file
+    extract_frame_size_command = "grep \"Send Statistics Send Frame Size\" " + send_log_file + " | awk \'{print $10, $7}\' > " + frame_size_stamp_file
 
-    with open(rate_stamp_file, 'w') as f:
-        for timestamp, bitrate in zip(rate_time, rate):
-            f.write(f"{timestamp} {bitrate}\n")
-    with open(frame_size_stamp_file, 'w') as f:
-        for timestamp, size in zip(frame_size_time, frame_size):
-            f.write(f"{timestamp} {size}\n")
+    os.system(extract_rate_command)
+    os.system(extract_frame_size_command)
+
+    rate_time = []
+    rate = []
+    read_data_from_file(rate_stamp_file, 2, [rate_time, rate], ' ')
+
+    frame_size_time = []
+    frame_size = []
+    read_data_from_file(frame_size_stamp_file, 2, [frame_size_time, frame_size], ' ')
 
     return rate_time, rate, frame_size_time, frame_size
 
@@ -329,23 +335,13 @@ def calc_delay_framesize_rate(recv_dir, res_dir):
     os.system("rm -f " + rate_file)
     os.system("rm -f " + rate_with_frame_index_file)
 
-    start_frame_idx, time_stamp_start = extract_timestamp_pairs(send_file,
-                                                                'Time Stamp Start')
-    end_frame_idx, time_stamp_end = extract_timestamp_pairs(recv_file,
-                                                            'Time Stamp End')
+    end_stamp_command = "grep \"Time Stamp\" " + recv_file + " | awk \'{print $4}\' > " + end_time_stamp_file
+    start_stamp_command = "grep \"Time Stamp\" " + send_file + " | awk \'{print $4}\' > " + start_time_stamp_file
+    os.system(start_stamp_command)
+    os.system(end_stamp_command)
 
-    with open(start_time_stamp_file, 'w') as f:
-        for frame_index, timestamp in zip(start_frame_idx, time_stamp_start):
-            f.write(f"Time Stamp Start:{frame_index}:{timestamp}\n")
-    with open(end_time_stamp_file, 'w') as f:
-        for frame_index, timestamp in zip(end_frame_idx, time_stamp_end):
-            f.write(f"Time Stamp End:{frame_index}:{timestamp}\n")
-
-    rate_time, rate, frame_size_time, frame_size = extract_rate_and_framesize(recv_dir)
-
-    if not rate_time or not frame_size_time or not time_stamp_end or not time_stamp_start:
-        raise RuntimeError(
-            'Missing expected timestamp or send-statistics log lines in send.log/recv.log')
+    read_data_from_file(start_time_stamp_file, 3, [[], start_frame_idx, time_stamp_start], ":")
+    read_data_from_file(end_time_stamp_file, 3, [[], end_frame_idx, time_stamp_end], ":")
 
     idx = 0
     for i in range(len(time_stamp_end)):
@@ -356,6 +352,7 @@ def calc_delay_framesize_rate(recv_dir, res_dir):
                 frame_delay.append(time_delay)
                 break
 
+    rate_time, rate, frame_size_time, frame_size = extract_rate_and_framesize(recv_dir)
     # frame size byte to kbps
     frame_size_bitrate = [(x * 8 * fps / 1000) for x in frame_size]
     start_time = min(rate_time[0], frame_size_time[0], time_stamp_end[0])
@@ -375,11 +372,15 @@ def calc_delay_framesize_rate(recv_dir, res_dir):
 def calculate_send2receive_index(res_dir, send_frames_dir, receive_correspoding_send_index):
     send2receive_index_file = res_dir + '/send2receive_index.log'
 
-    os.system("rm -f " + send2receive_index_file)
+    if os.path.exists(send2receive_index_file):
+        os.remove(send2receive_index_file)
 
     send2receive_index_list = []
 
     f_send2receive_index_file = open(send2receive_index_file, 'w')
+    if len(receive_correspoding_send_index) == 0:
+        f_send2receive_index_file.close()
+        return send2receive_index_list
 
     send_start_index = receive_correspoding_send_index[0]
     send_frame_cnt = int(len(os.listdir(send_frames_dir)))
@@ -423,17 +424,28 @@ def sync_frames(original_raw_frames_dir, rec_dir, res_dir, width, height):
 
     send2receive_index = []
     send_start_index = -1
-    with open(f'{res_dir}send2receive_index.log', 'r') as f:
+    send2receive_index_path = f'{res_dir}send2receive_index.log'
+    if not os.path.exists(send2receive_index_path):
+        return False
+
+    with open(send2receive_index_path, 'r') as f:
         for line in f.readlines():
             if send_start_index == -1:
                 send_start_index = int(line.split(',')[0])
             send2receive_index.append([int(line.split(',')[0]), int(line.split(',')[1])])
     print(f"send_start_index: {send_start_index}")
     print(len(send2receive_index))
+    if send_start_index == -1 or len(send2receive_index) == 0:
+        return False
 
-    send_frame_cnt = len(send2receive_index)
+    # `send_start_index` is an absolute frame number, not a list offset.
+    warmup_frame_count = 10
+    start_list_index = min(warmup_frame_count, len(send2receive_index))
+    if len(send2receive_index) <= start_list_index:
+        return False
+
     f_output_yuv = open(f'{updated_send_file_prefix}.yuv', 'wb')
-    for i in range(send_start_index + 10, len(send2receive_index)):
+    for i in range(start_list_index, len(send2receive_index)):
         send_img_path = original_raw_frames_dir + "frame" + str(send2receive_index[i][0]) + ".png"
         send_img = open(send_img_path, 'rb').read()
         # print(send_img_path)
@@ -441,7 +453,7 @@ def sync_frames(original_raw_frames_dir, rec_dir, res_dir, width, height):
     f_output_yuv.close()
 
     f_output_yuv = open(f'{updated_rec_file_prefix}.yuv', 'wb')
-    for i in range(send_start_index + 10, len(send2receive_index)):
+    for i in range(start_list_index, len(send2receive_index)):
         rev_img_path = receive_raw_frames_dir + "frame" + str(send2receive_index[i][1]) + ".png"
         rev_img = open(rev_img_path, 'rb').read()
         # print(rev_img_path)
@@ -450,20 +462,17 @@ def sync_frames(original_raw_frames_dir, rec_dir, res_dir, width, height):
 
     os.system(f'ffmpeg -s {width}x{height} -i {updated_rec_file_prefix}.yuv -c:v libx264 -preset superfast -qp 0 -y {updated_rec_file_prefix}.mp4')
     os.system(f'ffmpeg -s {width}x{height} -i {updated_send_file_prefix}.yuv -c:v libx264 -preset superfast -qp 0 -y {updated_send_file_prefix}.mp4')
+    return True
 
 def calculate_vmaf_score(rec_dir, send_filename, rec_filename):
-    if ffmpeg_supports_libvmaf():
-        vmaf_json_file = os.path.join(rec_dir, 'updated_recon_vmaf.json')
-        vmaf_command = (
-            f'{ffmpeg_path} -i {rec_dir}{send_filename}.mp4 '
-            f'-i {rec_dir}{rec_filename}.mp4 '
-            f'-lavfi "libvmaf=log_fmt=json:log_path={vmaf_json_file}" '
-            f'-f null -'
-        )
-        return os.system(vmaf_command)
-
-    vmaf_command = f'docker run --rm -v {rec_dir}:/socket gfdavila/easyvmaf -r /socket/{send_filename}.mp4 -d /socket/{rec_filename}.mp4'
-    return os.system(vmaf_command)
+    vmaf_score_json_file = os.path.join(rec_dir, "updated_recon_vmaf.json")
+    vmaf_log_file = os.path.join(rec_dir, "vmaf_ffmpeg.log")
+    vmaf_command = (
+        f"{ffmpeg_path} -i {rec_dir}/{rec_filename}.mp4 -i {rec_dir}/{send_filename}.mp4 "
+        f'-lavfi libvmaf=log_fmt=json:log_path={vmaf_score_json_file} -f null - '
+        f"> {vmaf_log_file} 2>&1"
+    )
+    os.system(vmaf_command)
 
 def generate_head_result(data, ratio):
     data.sort()
@@ -474,9 +483,6 @@ def generate_head_result(data, ratio):
 
 def read_json_file(rec_dir, vmaf_score_file):
     vmaf_score_json_file = f'{rec_dir}updated_recon_vmaf.json'
-    if not os.path.exists(vmaf_score_json_file):
-        return np.array([])
-
     f_vmaf_score = open(vmaf_score_file, 'w')
     vmaf_scores = []
 
@@ -495,32 +501,29 @@ def generate_vmaf_result(original_raw_frames_dir, rec_dir, res_dir, width, heigh
     if os.path.exists(vmaf_score_file):
         os.remove(vmaf_score_file)
 
-    sync_frames(original_raw_frames_dir, rec_dir, res_dir, width, height)
-    vmaf_exit_code = calculate_vmaf_score(rec_dir, 'updated_send', 'updated_recon')
+    if not sync_frames(original_raw_frames_dir, rec_dir, res_dir, width, height):
+        return np.array([])
+    calculate_vmaf_score(rec_dir, 'updated_send', 'updated_recon')
+    if not os.path.exists(f'{rec_dir}updated_recon_vmaf.json'):
+        return np.array([])
 
-    vmaf_scores = np.array([])
-    if vmaf_exit_code == 0:
-        vmaf_scores = read_json_file(rec_dir, vmaf_score_file)
-    else:
-        if platform.machine().lower() in ('aarch64', 'arm64') and not ffmpeg_supports_libvmaf():
-            print('Warning: VMAF step skipped because easyvmaf is amd64-only and local ffmpeg has no libvmaf support on this arm64 host.')
-        else:
-            print('Warning: VMAF step skipped because Docker/native VMAF execution failed.')
+    vmaf_scores = read_json_file(rec_dir, vmaf_score_file)
 
     updated_send_file_prefix = f'{rec_dir}updated_send'
     updated_rec_file_prefix = f'{rec_dir}updated_recon'
-    os.system(f'rm -f {updated_send_file_prefix}.mp4')
-    os.system(f'rm -f {updated_rec_file_prefix}.mp4')
-    os.system(f'rm -f {updated_send_file_prefix}.yuv')
-    os.system(f'rm -f {updated_rec_file_prefix}.yuv')
+    os.system(f'rm {updated_send_file_prefix}.mp4')
+    os.system(f'rm {updated_rec_file_prefix}.mp4')
+    os.system(f'rm {updated_send_file_prefix}.yuv')
+    os.system(f'rm {updated_rec_file_prefix}.yuv')
 
     return vmaf_scores
 
 def decode_recv_video(cfg):
     re_extract_images = True
     root_dir = os.path.dirname(os.getcwd()) + "/"
-    recv_dir = f"{root_dir}result/{cfg.data}/rec/"
-    res_dir = f"{root_dir}result/{cfg.data}/res/"
+    experiment_name = get_experiment_name(cfg)
+    recv_dir = f"{root_dir}result/{experiment_name}/rec/"
+    res_dir = f"{root_dir}result/{experiment_name}/res/"
 
     os.system("mkdir -p " + res_dir)
 
@@ -531,7 +534,6 @@ def decode_recv_video(cfg):
     receive_correspoding_file = res_dir + "receive_correspoding_index.log"
 
     if re_extract_images:
-        trim_incomplete_i420_tail(recv_video_path, cfg.width, cfg.height)
         os.system("rm -rf " + recv_raw_frames_dir)
         os.system("mkdir -p " + recv_raw_frames_dir)
         # Extract all frames from recevied yuv file
@@ -539,15 +541,11 @@ def decode_recv_video(cfg):
           									-i {recv_video_path} {recv_raw_frames_dir}/frame%d.png -y"
         os.system(ffmpeg_command)
     received_frame_cnt = len(os.listdir(recv_raw_frames_dir))
+    if received_frame_cnt == 0:
+        return [], [], np.array([]), []
 
     delay, overall_delay = calc_delay_framesize_rate(recv_dir, res_dir)
     drop_frames_index, receive_correspoding_send_index = scan_qrcode_fast(recv_raw_frames_dir, received_frame_cnt)
-    send_frame_cnt = len(os.listdir(send_raw_frames_dir)) if os.path.exists(send_raw_frames_dir) else 0
-    if not receive_correspoding_send_index:
-        open(receive_correspoding_file, 'w').close()
-        open(res_dir + 'send2receive_index.log', 'w').close()
-        os.system("rm -rf " + recv_raw_frames_dir)
-        return delay, list(range(1, send_frame_cnt + 1)), np.array([]), overall_delay
     print(f"Drop frames index: {drop_frames_index}")
     print(len(drop_frames_index))
 
@@ -555,13 +553,13 @@ def decode_recv_video(cfg):
     for idx in range(len(receive_correspoding_send_index)):
         f_receive_correspoding.write(str(idx + 1) + "," + str(receive_correspoding_send_index[idx]) + "\n")
     f_receive_correspoding.close()
+    if len(receive_correspoding_send_index) == 0:
+        os.system("rm -rf " + recv_raw_frames_dir)
+        return delay, drop_frames_index, np.array([]), overall_delay
 
     calculate_send2receive_index(res_dir, send_raw_frames_dir, receive_correspoding_send_index)
 
-    if getattr(cfg, 'skip_vmaf', 0):
-        vmaf_scores = np.array([])
-    else:
-        vmaf_scores = generate_vmaf_result(send_raw_frames_dir, recv_dir, res_dir, cfg.width, cfg.height)
+    vmaf_scores = generate_vmaf_result(send_raw_frames_dir, recv_dir, res_dir, cfg.width, cfg.height)
 
     os.system("rm -rf " + recv_raw_frames_dir)
 
@@ -575,44 +573,17 @@ def start_process(cmd, error_log_file=None):
     else:
         return subprocess.Popen(cmd, shell=True, stdin=subprocess.PIPE, preexec_fn=os.setsid)
 
-def wrap_command(wrapper, command):
-    wrapper = (wrapper or "").strip()
-    if not wrapper:
-        return command
-    return f"{wrapper} {command}"
-
-def bool_flag(value):
-    return 'true' if int(value) else 'false'
-
-def stop_process_group(process, initial_signal=signal.SIGINT, wait_seconds=5.0):
-    if process is None:
-        return
-    if process.poll() is not None:
-        return
-
-    try:
-        os.killpg(process.pid, initial_signal)
-        process.wait(timeout=wait_seconds)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    except ProcessLookupError:
-        return
-
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=2.0)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    except ProcessLookupError:
-        return
-
+def kill_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
     try:
         os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=2.0)
-    except (subprocess.TimeoutExpired, ProcessLookupError):
-        return
+    except ProcessLookupError:
+        pass
 
 def generate_tail_result(data, ratio):
     data.sort()
@@ -621,179 +592,139 @@ def generate_tail_result(data, ratio):
     mean_tail_data = np.mean(tail_data)
     return mean_tail_data
 
-def compute_longest_drop_burst(drop_frames_index):
-    if not drop_frames_index:
-        return 0
+def extract_deadline_aware_rtx_events(recv_dir):
+    send_log_file = os.path.join(recv_dir, "send.log")
+    summary_file = os.path.join(recv_dir, "deadline_aware_rtx_summary.log")
+    events = []
 
-    longest = 1
-    current = 1
-    for idx in range(1, len(drop_frames_index)):
-        if drop_frames_index[idx] == drop_frames_index[idx - 1] + 1:
-            current += 1
-            longest = max(longest, current)
-        else:
-            current = 1
-    return longest
+    if not os.path.exists(send_log_file):
+        return events
 
-def load_numeric_column(file_path, column_index):
-    values = []
-    if not os.path.exists(file_path):
-        return values
+    with open(send_log_file, "r") as f:
+        for line in f:
+            if "DeadlineAwareRTX suppress" in line:
+                events.append(line.strip())
 
-    with open(file_path, 'r') as input_file:
-        for line in input_file:
-            parts = line.strip().split(',')
-            if len(parts) <= column_index or not parts[column_index]:
-                continue
-            try:
-                values.append(float(parts[column_index]))
-            except ValueError:
-                continue
-    return values
+    with open(summary_file, "w") as f:
+        f.write(f"suppressed_rtx_count,{len(events)}\n")
+        for event in events:
+            f.write(event + "\n")
 
-def count_log_occurrences(file_path, needle):
-    if not os.path.exists(file_path):
-        return 0
+    return events
 
-    count = 0
-    with open(file_path, 'r') as input_file:
-        for line in input_file:
-            if needle in line:
-                count += 1
-    return count
 
-def compute_adaptive_activity_stats(file_path):
-    stats = {
-        'enable_count': 0,
-        'disable_count': 0,
-        'total_bitrate_updates': 0,
-        'active_bitrate_updates': 0,
-        'total_send_frames': 0,
-        'active_send_frames': 0,
-    }
-    if not os.path.exists(file_path):
-        return stats
+def extract_experiment_packet_loss_events(recv_dir):
+    send_log_file = os.path.join(recv_dir, "send.log")
+    summary_file = os.path.join(recv_dir, "experiment_packet_loss_summary.log")
+    events = []
 
-    adaptive_active = False
-    with open(file_path, 'r') as input_file:
-        for line in input_file:
-            if 'Adaptive frame drop override enabled' in line:
-                adaptive_active = True
-                stats['enable_count'] += 1
-                continue
-            if 'Adaptive frame drop override disabled' in line:
-                adaptive_active = False
-                stats['disable_count'] += 1
-                continue
-            if 'OnBitrateUpdated' in line:
-                stats['total_bitrate_updates'] += 1
-                if adaptive_active:
-                    stats['active_bitrate_updates'] += 1
-            if 'Time Stamp Start:' in line:
-                stats['total_send_frames'] += 1
-                if adaptive_active:
-                    stats['active_send_frames'] += 1
+    if not os.path.exists(send_log_file):
+        return events
 
-    return stats
+    with open(send_log_file, "r") as f:
+        for line in f:
+            if "ExperimentPacketLoss drop" in line:
+                events.append(line.strip())
 
-def write_summary_file(cfg, delay, drop_frames_index, vmaf_scores, overall_delay):
-    root_dir = os.path.dirname(os.getcwd()) + "/"
-    res_dir = f"{root_dir}result/{cfg.data}/res/"
-    recv_dir = f"{root_dir}result/{cfg.data}/rec/"
-    send_frames_dir = f"{root_dir}send/{cfg.data}/"
-    summary_path = os.path.join(res_dir, 'summary.txt')
+    with open(summary_file, "w") as f:
+        f.write(f"dropped_media_packets,{len(events)}\n")
+        for event in events:
+            f.write(event + "\n")
 
-    delay = np.array(delay)
-    overall_delay = np.array(overall_delay)
-    vmaf_scores = np.array(vmaf_scores)
-    rate_values = load_numeric_column(os.path.join(res_dir, 'rate.log'), 1)
-    frame_size_values = load_numeric_column(os.path.join(res_dir, 'frame_size.log'), 3)
-    send_log_path = os.path.join(recv_dir, 'send.log')
-    send_frame_count = len(os.listdir(send_frames_dir)) if os.path.exists(send_frames_dir) else 0
-    drop_ratio = (len(drop_frames_index) / send_frame_count) if send_frame_count else 0.0
-    adaptive_activity_stats = compute_adaptive_activity_stats(send_log_path)
-    adaptive_frame_drop_enable_count = adaptive_activity_stats['enable_count']
-    adaptive_frame_drop_disable_count = adaptive_activity_stats['disable_count']
-    active_bitrate_update_ratio = (
-        adaptive_activity_stats['active_bitrate_updates'] /
-        adaptive_activity_stats['total_bitrate_updates']
-        if adaptive_activity_stats['total_bitrate_updates'] else 0.0)
-    active_send_frame_ratio = (
-        adaptive_activity_stats['active_send_frames'] /
-        adaptive_activity_stats['total_send_frames']
-        if adaptive_activity_stats['total_send_frames'] else 0.0)
+    return events
 
-    with open(summary_path, 'w') as summary_file:
-        summary_file.write(f"video_name={cfg.data}\n")
-        summary_file.write(f"width={cfg.width}\n")
-        summary_file.write(f"height={cfg.height}\n")
-        summary_file.write(f"server_ip={getattr(cfg, 'server_ip', '') or ''}\n")
-        summary_file.write(f"server_port={getattr(cfg, 'server_port', '') or ''}\n")
-        summary_file.write(f"enable_mae={getattr(cfg, 'enable_mae', '')}\n")
-        summary_file.write(f"enable_adaptive_frame_drop={getattr(cfg, 'enable_adaptive_frame_drop', '')}\n")
-        summary_file.write(f"adaptive_frame_drop_enable_count={adaptive_frame_drop_enable_count}\n")
-        summary_file.write(f"adaptive_frame_drop_disable_count={adaptive_frame_drop_disable_count}\n")
-        summary_file.write(f"adaptive_frame_drop_total_bitrate_updates={adaptive_activity_stats['total_bitrate_updates']}\n")
-        summary_file.write(f"adaptive_frame_drop_active_bitrate_updates={adaptive_activity_stats['active_bitrate_updates']}\n")
-        summary_file.write(f"adaptive_frame_drop_active_bitrate_update_ratio={active_bitrate_update_ratio:.6f}\n")
-        summary_file.write(f"adaptive_frame_drop_total_send_frames={adaptive_activity_stats['total_send_frames']}\n")
-        summary_file.write(f"adaptive_frame_drop_active_send_frames={adaptive_activity_stats['active_send_frames']}\n")
-        summary_file.write(f"adaptive_frame_drop_active_send_frame_ratio={active_send_frame_ratio:.6f}\n")
-        summary_file.write(f"disable_frame_drop={getattr(cfg, 'disable_frame_drop', '')}\n")
-        summary_file.write(f"sender_wrapper={getattr(cfg, 'sender_wrapper', '') or ''}\n")
-        summary_file.write(f"receiver_wrapper={getattr(cfg, 'receiver_wrapper', '') or ''}\n")
-        summary_file.write(f"send_frame_count={send_frame_count}\n")
-        summary_file.write(f"drop_frames_count={len(drop_frames_index)}\n")
-        summary_file.write(f"drop_frames_ratio={drop_ratio:.6f}\n")
-        summary_file.write(f"longest_drop_burst={compute_longest_drop_burst(drop_frames_index)}\n")
-        summary_file.write(f"average_delay_ms={np.mean(delay):.6f}\n" if delay.size else "average_delay_ms=nan\n")
-        summary_file.write(f"tail_10_delay_ms={generate_tail_result(delay.tolist(), 0.1):.6f}\n" if delay.size else "tail_10_delay_ms=nan\n")
-        summary_file.write(f"average_overall_delay_ms={np.mean(overall_delay):.6f}\n" if overall_delay.size else "average_overall_delay_ms=nan\n")
-        summary_file.write(f"tail_10_overall_delay_ms={generate_tail_result(overall_delay.tolist(), 0.1):.6f}\n" if overall_delay.size else "tail_10_overall_delay_ms=nan\n")
-        summary_file.write(f"average_bitrate_kbps={np.mean(rate_values):.6f}\n" if rate_values else "average_bitrate_kbps=\n")
-        summary_file.write(f"bitrate_stddev_kbps={np.std(rate_values):.6f}\n" if rate_values else "bitrate_stddev_kbps=\n")
-        summary_file.write(f"average_frame_size_bytes={np.mean(frame_size_values):.6f}\n" if frame_size_values else "average_frame_size_bytes=\n")
-        summary_file.write(f"frame_size_stddev_bytes={np.std(frame_size_values):.6f}\n" if frame_size_values else "frame_size_stddev_bytes=\n")
-        if vmaf_scores.size > 0:
-            summary_file.write(f"average_vmaf={np.mean(vmaf_scores):.6f}\n")
-        else:
-            summary_file.write("average_vmaf=unavailable\n")
 
-    return summary_path
+def bool_flag(value):
+    return "true" if bool(value) else "false"
+
+
+def get_experiment_name(cfg):
+    if hasattr(cfg, "run_tag") and cfg.run_tag:
+        return f"{cfg.data}_{cfg.run_tag}"
+    return cfg.data
+
+
+def build_fake_network_fieldtrial(cfg):
+    fake_network_items = []
+
+    if cfg.fake_network_queue_length_packets > 0:
+        fake_network_items.append(
+            f"queue_length_packets:{cfg.fake_network_queue_length_packets}"
+        )
+    if cfg.fake_network_delay_ms > 0:
+        fake_network_items.append(f"queue_delay_ms:{cfg.fake_network_delay_ms}")
+    if cfg.fake_network_delay_stddev_ms > 0:
+        fake_network_items.append(
+            "delay_standard_deviation_ms:"
+            f"{cfg.fake_network_delay_stddev_ms}"
+        )
+    if cfg.fake_network_link_capacity_kbps > 0:
+        fake_network_items.append(
+            f"link_capacity_kbps:{cfg.fake_network_link_capacity_kbps}"
+        )
+    if cfg.fake_network_loss_percent > 0:
+        fake_network_items.append(
+            f"loss_percent:{cfg.fake_network_loss_percent}"
+        )
+    if cfg.fake_network_allow_reordering:
+        fake_network_items.append("allow_reordering:true")
+    if cfg.fake_network_avg_burst_loss_length > 0:
+        fake_network_items.append(
+            "avg_burst_loss_length:"
+            f"{cfg.fake_network_avg_burst_loss_length}"
+        )
+    if cfg.fake_network_packet_overhead > 0:
+        fake_network_items.append(
+            f"packet_overhead:{cfg.fake_network_packet_overhead}"
+        )
+
+    if not fake_network_items:
+        return DEFAULT_FORCE_FIELDTRIALS
+
+    network_cfg = ",".join(fake_network_items)
+    return (
+        DEFAULT_FORCE_FIELDTRIALS
+        + f"WebRTC-FakeNetworkSendConfig/{network_cfg}/"
+        + f"WebRTC-FakeNetworkReceiveConfig/{network_cfg}/"
+    )
 
 def send_and_recv_video(cfg):
     root_dir = os.path.dirname(os.path.dirname(os.getcwd())) + "/"
+    experiment_name = get_experiment_name(cfg)
 
-    client_bin = resolve_example_binary(root_dir, "peerconnection_localvideo")
-    send_bin = client_bin
-    server_bin = resolve_example_binary(root_dir, "peerconnection_server")
+    client_bin = root_dir + "out/Default/peerconnection_localvideo"
+    send_bin = root_dir + "out/Default/peerconnection_localvideo"
     
     server_ip = cfg.server_ip
     port = cfg.server_port
 
-    recv_dir = f"{root_dir}my_experiment/result/{cfg.data}/rec/"
+    recv_dir = f"{root_dir}my_experiment/result/{experiment_name}/rec/"
     recv_file = f"{recv_dir}recon.yuv"
     send_video_path = f"{root_dir}my_experiment/data/{cfg.data}_qrcode.yuv"
+    force_fieldtrials = build_fake_network_fieldtrial(cfg)
+    quoted_force_fieldtrials = shlex.quote(force_fieldtrials)
 
-    server_command = f"{shlex.quote(server_bin)} --port {port}"
-    send_command = f"{shlex.quote(send_bin)} --file {shlex.quote(send_video_path)} --height {cfg.height}\
+    server_command = f"{root_dir}out/Default/peerconnection_server --port {port} &"
+    send_command = f"{send_bin} --file {send_video_path} --height {cfg.height}\
                                 --width {cfg.width} --fps {fps}\
                                 --server {server_ip} --port {port}\
-                                --enable_mae={bool_flag(cfg.enable_mae)} \
-                                --enable_adaptive_frame_drop={bool_flag(cfg.enable_adaptive_frame_drop)} \
-                                --disable_frame_drop={bool_flag(cfg.disable_frame_drop)}"
-    recv_command = f"{shlex.quote(client_bin)} --recon {shlex.quote(recv_file)} --server {server_ip} --port {port}"
+                                --enable_mae={bool_flag(cfg.enable_mae)} --disable_frame_drop={bool_flag(cfg.disable_frame_drop)}\
+                                --codec_choose {cfg.codec_choose}\
+                                --enable_deadline_aware_rtx={bool_flag(cfg.enable_deadline_aware_rtx)}\
+                                --target_latency_ms {cfg.target_latency_ms}\
+                                --late_rtx_guard_ms {cfg.late_rtx_guard_ms}\
+                                --important_packet_extra_slack_ms {cfg.important_packet_extra_slack_ms}\
+                                --experiment_packet_loss_percent {cfg.experiment_packet_loss_percent}\
+                                --force_fieldtrials {quoted_force_fieldtrials}"
+    recv_command = f"{client_bin} --recon {recv_file} --server {server_ip} --port {port}\
+                                --force_fieldtrials {quoted_force_fieldtrials}"
 
-    server_command = wrap_command(cfg.server_wrapper, server_command)
-    send_command = wrap_command(cfg.sender_wrapper, send_command)
-    recv_command = wrap_command(cfg.receiver_wrapper, recv_command)
+    print(f"Using force_fieldtrials: {force_fieldtrials}")
 
     os.system("mkdir -p " + recv_dir)
 
-    server_process = None
-    if cfg.start_local_server:
-        server_process = start_process(server_command)
-        time.sleep(1)
+    server_process = start_process(server_command)
+    time.sleep(1)
 
     recv_process = start_process(recv_command, recv_dir + "recv.log")
     time.sleep(1)
@@ -801,30 +732,42 @@ def send_and_recv_video(cfg):
     send_process = start_process(send_command, recv_dir + "send.log")
     send_process.wait()
 
-    # Allow the receiver to drain the last rendered frame before shutdown.
-    time.sleep(2)
-    stop_process_group(recv_process)
-    stop_process_group(server_process)
+    kill_process(recv_process)
+    kill_process(server_process)
+    deadline_aware_rtx_events = extract_deadline_aware_rtx_events(recv_dir)
+    experiment_packet_loss_events = extract_experiment_packet_loss_events(recv_dir)
 
     delay, drop_frames_index, vmaf_scores, overall_delay = decode_recv_video(cfg)
     delay = np.array(delay)
     vmaf_scores = np.array(vmaf_scores)
     overall_delay = np.array(overall_delay)
+    if (
+        len(delay) == 0
+        or len(overall_delay) == 0
+        or len(vmaf_scores) < cfg.min_eval_vmaf_frames
+    ):
+        print(f"----------- Current result for {cfg.data} is: ---------------")
+        print("Experiment did not yield enough decoded frames for full metrics.")
+        print(
+            f"VMAF frames available: {len(vmaf_scores)} "
+            f"(minimum required: {cfg.min_eval_vmaf_frames})"
+        )
+        print("Drop frames count: ", len(drop_frames_index))
+        print("Experiment dropped media packets: ", len(experiment_packet_loss_events))
+        print("Suppressed RTX count: ", len(deadline_aware_rtx_events))
+        return
 
     avg_delay = np.mean(delay)
+    avg_vmaf = np.mean(vmaf_scores)
     avg_overall_delay = np.mean(overall_delay)
-    summary_path = write_summary_file(cfg, delay.tolist(), drop_frames_index,
-                                      vmaf_scores.tolist(), overall_delay.tolist())
     
     print(f"----------- Current result for {cfg.data} is: ---------------")
     print(f"Average Delay: {avg_delay}, Tail 10% Delay: {generate_tail_result(delay.tolist(), 0.1)}")
     print(f"Average Overall Delay: {avg_overall_delay}, Tail 10% Overall Delay: {generate_tail_result(overall_delay.tolist(), 0.1)}")
-    if vmaf_scores.size > 0:
-        print("Average VMAF: ", np.mean(vmaf_scores))
-    else:
-        print("Average VMAF: unavailable (Docker/VMAF step did not complete)")
+    print("Average VMAF: ", avg_vmaf)
     print("Drop frames count: ", len(drop_frames_index))
-    print("Summary file: ", summary_path)
+    print("Experiment dropped media packets: ", len(experiment_packet_loss_events))
+    print("Suppressed RTX count: ", len(deadline_aware_rtx_events))
 
 ## Show figure
 def show_multi_plot_fig(files, x_indexes, y_indexes, labels, x_label, y_label, fig_file, start_index = 0, end_index = 10000):
@@ -882,11 +825,12 @@ def show_experiment_fig(data_file, fig_file, x_index, y_index, label, x_label, s
     plt.savefig(fig_file, bbox_inches = 'tight', pad_inches = 0.1)
 
 def show_fig(cfg):
-    fig_dir = f"../result/{cfg.data}/fig/"
+    experiment_name = get_experiment_name(cfg)
+    fig_dir = f"../result/{experiment_name}/fig/"
     os.system("rm -rf " + fig_dir)
     os.system("mkdir -p " + fig_dir)
 
-    res_dir = f"../result/{cfg.data}/res/"
+    res_dir = f"../result/{experiment_name}/res/"
     vmaf_log_file = res_dir + "vmaf_score.log"
     frame_size_file = res_dir + "frame_size.log"
     rate_file_with_frame_index = res_dir + "rate_with_frame_index.log"
@@ -910,14 +854,23 @@ def parse_args():
     parser.add_argument("--server_ip", type=str)
     parser.add_argument("--server_port", type=str)
     parser.add_argument("--enable_mae", type=int, default=1)
-    parser.add_argument("--enable_adaptive_frame_drop", type=int, default=0)
     parser.add_argument("--disable_frame_drop", type=int, default=0)
-    parser.add_argument("--sender_wrapper", type=str, default="")
-    parser.add_argument("--receiver_wrapper", type=str, default="")
-    parser.add_argument("--server_wrapper", type=str, default="")
-    parser.add_argument("--start_local_server", type=int, default=1)
-    parser.add_argument("--skip_vmaf", type=int, default=0)
-    parser.add_argument("--skip_figures", type=int, default=0)
+    parser.add_argument("--codec_choose", type=int, default=0)
+    parser.add_argument("--enable_deadline_aware_rtx", type=int, default=0)
+    parser.add_argument("--target_latency_ms", type=int, default=180)
+    parser.add_argument("--late_rtx_guard_ms", type=int, default=20)
+    parser.add_argument("--important_packet_extra_slack_ms", type=int, default=40)
+    parser.add_argument("--experiment_packet_loss_percent", type=int, default=0)
+    parser.add_argument("--fake_network_queue_length_packets", type=int, default=0)
+    parser.add_argument("--fake_network_delay_ms", type=int, default=0)
+    parser.add_argument("--fake_network_delay_stddev_ms", type=int, default=0)
+    parser.add_argument("--fake_network_link_capacity_kbps", type=int, default=0)
+    parser.add_argument("--fake_network_loss_percent", type=int, default=0)
+    parser.add_argument("--fake_network_allow_reordering", type=int, default=0)
+    parser.add_argument("--fake_network_avg_burst_loss_length", type=int, default=0)
+    parser.add_argument("--fake_network_packet_overhead", type=int, default=0)
+    parser.add_argument("--run_tag", type=str, default="")
+    parser.add_argument("--min_eval_vmaf_frames", type=int, default=20)
 
     return parser.parse_args()
 
@@ -927,13 +880,6 @@ if __name__ == "__main__":
         overlay_qrcode_to_video(cfg)
     elif cfg.option == "send_and_recv":
         send_and_recv_video(cfg)
-    elif cfg.option == "analyze_only":
-        delay, drop_frames_index, vmaf_scores, overall_delay = decode_recv_video(cfg)
-        summary_path = write_summary_file(cfg, delay, drop_frames_index,
-                                          vmaf_scores, overall_delay)
-        print("Summary file: ", summary_path)
-        if not cfg.skip_figures:
-            show_fig(cfg)
     elif cfg.option == "show_fig":
         show_fig(cfg)
     else:

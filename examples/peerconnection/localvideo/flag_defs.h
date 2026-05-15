@@ -47,14 +47,41 @@ ABSL_FLAG(int,fps,kDefaultFps,"The fps of the video file to stream to the peer."
 
 ABSL_FLAG(bool,gui,kDefaultisGUI,"Graphical User Interface");
 
+ABSL_FLAG(int,
+          codec_choose,
+          kDefaultCodecChoose,
+          "Video codec selection. 0: VP8/builtin path, 1: AV1/builtin path, "
+          "2: x264 original, 3: Salsify, 4: x264 adaptive, 5: CBR.");
+
 ABSL_FLAG(bool,enable_mae,true,"Enable More Adaptive Encoder");
 
-ABSL_FLAG(bool,
-          enable_adaptive_frame_drop,
-          false,
-          "Temporarily re-enable frame dropping under sustained congestion or encoder overuse.");
-
 ABSL_FLAG(bool,disable_frame_drop,true,"Disable Frame Drop");
+
+ABSL_FLAG(bool,
+          enable_deadline_aware_rtx,
+          false,
+          "Enable deadline-aware retransmission suppression.");
+
+ABSL_FLAG(int,
+          target_latency_ms,
+          180,
+          "Target end-to-end latency budget in milliseconds.");
+
+ABSL_FLAG(int,
+          late_rtx_guard_ms,
+          20,
+          "Extra guard time used when estimating retransmission viability.");
+
+ABSL_FLAG(int,
+          important_packet_extra_slack_ms,
+          40,
+          "Additional slack for key packets such as keyframes or frame heads.");
+
+ABSL_FLAG(int,
+          experiment_packet_loss_percent,
+          0,
+          "Experiment-only deterministic media packet loss percentage "
+          "(0-100). Important packets are excluded.");
 
 ABSL_FLAG(int,
           port,

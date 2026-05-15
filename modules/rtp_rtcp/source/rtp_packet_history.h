@@ -108,6 +108,9 @@ class RtpPacketHistory {
   // be retransmitted.
   bool GetPacketState(uint16_t sequence_number) const;
 
+  // Returns how many times the packet has already been retransmitted.
+  size_t GetPacketRetransmissionCount(uint16_t sequence_number) const;
+
   // Get the packet (if any) from the history, that is deemed most likely to
   // the remote side. This is calculated from heuristics such as packet age
   // and times retransmitted. Updated the send time of the packet, so is not

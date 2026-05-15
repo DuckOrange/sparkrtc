@@ -30,6 +30,7 @@
 #include "rtc_base/arraysize.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/experiments/field_trial_parser.h"
+#include "rtc_base/helpers.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/numerics/safe_minmax.h"
 #include "rtc_base/rate_limiter.h"
@@ -43,6 +44,8 @@ constexpr size_t kRtpHeaderLength = 12;
 
 // Min size needed to get payload padding from packet history.
 constexpr int kMinPayloadPaddingBytes = 50;
+constexpr TimeDelta kFrameRetransmissionStateTtl = TimeDelta::Seconds(2);
+constexpr size_t kMaxFrameRetransmissionStates = 128;
 
 // Determines how much larger a payload padding packet may be, compared to the
 // requested padding size.
@@ -269,6 +272,20 @@ void RTPSender::SetRtxPayloadType(int payload_type,
 int32_t RTPSender::ReSendPacket(uint16_t packet_id) {
   int32_t packet_size = 0;
   const bool rtx = (RtxStatus() & kRtxRetransmitted) > 0;
+  const bool enable_deadline_aware_rtx = rtc::GetEnableDeadlineAwareRtx();
+  const TimeDelta target_latency =
+      TimeDelta::Millis(rtc::GetTargetLatencyMs());
+  const TimeDelta late_rtx_guard =
+      TimeDelta::Millis(rtc::GetLateRtxGuardMs());
+  const TimeDelta important_packet_extra_slack =
+      TimeDelta::Millis(rtc::GetImportantPacketExtraSlackMs());
+  TimeDelta last_avg_rtt = TimeDelta::Zero();
+  {
+    MutexLock lock(&send_mutex_);
+    last_avg_rtt = last_avg_rtt_;
+  }
+  const size_t previous_retransmissions =
+      packet_history_->GetPacketRetransmissionCount(packet_id);
 
   std::unique_ptr<RtpPacketToSend> packet =
       packet_history_->GetPacketAndMarkAsPending(
@@ -278,6 +295,104 @@ int32_t RTPSender::ReSendPacket(uint16_t packet_id) {
             // reasons.
             packet_size = stored_packet.size();
             std::unique_ptr<RtpPacketToSend> retransmit_packet;
+            if (enable_deadline_aware_rtx &&
+                stored_packet.capture_time().IsFinite() &&
+                target_latency > TimeDelta::Zero()) {
+              const bool has_rtt_estimate = last_avg_rtt > TimeDelta::Zero();
+              const bool important_packet =
+                  stored_packet.is_key_frame() ||
+                  stored_packet.is_first_packet_of_frame() ||
+                  stored_packet.Marker();
+              FrameRetransmissionState& frame_state =
+                  GetFrameRetransmissionState(stored_packet.Timestamp(),
+                                              stored_packet.capture_time());
+              const TimeDelta packet_age =
+                  clock_->CurrentTime() - stored_packet.capture_time();
+              const TimeDelta estimated_repair_time =
+                  last_avg_rtt + late_rtx_guard;
+              TimeDelta allowed_latency = target_latency;
+              if (important_packet) {
+                allowed_latency += important_packet_extra_slack;
+              }
+              const bool clearly_late_first_retransmission =
+                  has_rtt_estimate && !important_packet &&
+                  previous_retransmissions == 0 &&
+                  packet_age > allowed_latency + late_rtx_guard &&
+                  packet_age + estimated_repair_time > allowed_latency;
+              bool should_evaluate_deadline =
+                  has_rtt_estimate && previous_retransmissions > 0;
+              if (has_rtt_estimate && frame_state.abandoned &&
+                  !important_packet) {
+                ++frame_state.suppressed_packets;
+                RTC_LOG(LS_INFO)
+                    << "DeadlineAwareRTX suppress seq="
+                    << stored_packet.SequenceNumber()
+                    << " decision_reason=frame_abandoned"
+                    << " previous_retransmissions="
+                    << previous_retransmissions
+                    << " age_ms=" << packet_age.ms()
+                    << " avg_rtt_ms=" << last_avg_rtt.ms()
+                    << " estimated_repair_ms=" << estimated_repair_time.ms()
+                    << " allowed_latency_ms=" << allowed_latency.ms()
+                    << " key_frame=" << stored_packet.is_key_frame()
+                    << " first_packet_of_frame="
+                    << stored_packet.is_first_packet_of_frame()
+                    << " last_packet_of_frame=" << stored_packet.Marker()
+                    << " important_packet=" << important_packet
+                    << " frame_suppressed_packets="
+                    << frame_state.suppressed_packets;
+                return retransmit_packet;
+              }
+              if (clearly_late_first_retransmission) {
+                frame_state.abandoned = true;
+                ++frame_state.suppressed_packets;
+                RTC_LOG(LS_INFO)
+                    << "DeadlineAwareRTX suppress seq="
+                    << stored_packet.SequenceNumber()
+                    << " decision_reason=late_first_rtx_deadline"
+                    << " previous_retransmissions="
+                    << previous_retransmissions
+                    << " age_ms=" << packet_age.ms()
+                    << " avg_rtt_ms=" << last_avg_rtt.ms()
+                    << " estimated_repair_ms=" << estimated_repair_time.ms()
+                    << " allowed_latency_ms=" << allowed_latency.ms()
+                    << " key_frame=" << stored_packet.is_key_frame()
+                    << " first_packet_of_frame="
+                    << stored_packet.is_first_packet_of_frame()
+                    << " last_packet_of_frame=" << stored_packet.Marker()
+                    << " important_packet=" << important_packet
+                    << " frame_abandoned=" << frame_state.abandoned
+                    << " frame_suppressed_packets="
+                    << frame_state.suppressed_packets;
+                return retransmit_packet;
+              }
+              if (should_evaluate_deadline &&
+                  packet_age + estimated_repair_time > allowed_latency) {
+                if (!important_packet) {
+                  frame_state.abandoned = true;
+                  ++frame_state.suppressed_packets;
+                }
+                RTC_LOG(LS_INFO)
+                    << "DeadlineAwareRTX suppress seq="
+                    << stored_packet.SequenceNumber()
+                    << " decision_reason=repeated_nack_deadline"
+                    << " previous_retransmissions="
+                    << previous_retransmissions
+                    << " age_ms=" << packet_age.ms()
+                    << " avg_rtt_ms=" << last_avg_rtt.ms()
+                    << " estimated_repair_ms=" << estimated_repair_time.ms()
+                    << " allowed_latency_ms=" << allowed_latency.ms()
+                    << " key_frame=" << stored_packet.is_key_frame()
+                    << " first_packet_of_frame="
+                    << stored_packet.is_first_packet_of_frame()
+                    << " last_packet_of_frame=" << stored_packet.Marker()
+                    << " important_packet=" << important_packet
+                    << " frame_abandoned=" << frame_state.abandoned
+                    << " frame_suppressed_packets="
+                    << frame_state.suppressed_packets;
+                return retransmit_packet;
+              }
+            }
             if (retransmission_rate_limiter_ &&
                 !retransmission_rate_limiter_->TryUseRate(packet_size)) {
               return retransmit_packet;
@@ -313,6 +428,48 @@ int32_t RTPSender::ReSendPacket(uint16_t packet_id) {
   return packet_size;
 }
 
+void RTPSender::CleanupFrameRetransmissionStates(
+    Timestamp current_capture_time) {
+  if (!current_capture_time.IsFinite()) {
+    return;
+  }
+
+  for (auto it = frame_retransmission_states_.begin();
+       it != frame_retransmission_states_.end();) {
+    if (!it->second.capture_time.IsFinite() ||
+        it->second.capture_time + kFrameRetransmissionStateTtl <
+            current_capture_time) {
+      it = frame_retransmission_states_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  while (frame_retransmission_states_.size() > kMaxFrameRetransmissionStates) {
+    auto oldest_it = frame_retransmission_states_.begin();
+    for (auto it = std::next(frame_retransmission_states_.begin());
+         it != frame_retransmission_states_.end(); ++it) {
+      if (it->second.capture_time < oldest_it->second.capture_time) {
+        oldest_it = it;
+      }
+    }
+    frame_retransmission_states_.erase(oldest_it);
+  }
+}
+
+RTPSender::FrameRetransmissionState& RTPSender::GetFrameRetransmissionState(
+    uint32_t rtp_timestamp,
+    Timestamp capture_time) {
+  CleanupFrameRetransmissionStates(capture_time);
+
+  auto [it, inserted] = frame_retransmission_states_.try_emplace(
+      rtp_timestamp, FrameRetransmissionState{capture_time, false, 0});
+  if (!inserted && it->second.capture_time != capture_time) {
+    it->second = FrameRetransmissionState{capture_time, false, 0};
+  }
+  return it->second;
+}
+
 void RTPSender::OnReceivedAckOnSsrc(int64_t extended_highest_sequence_number) {
   MutexLock lock(&send_mutex_);
   bool update_required = !ssrc_has_acked_;
@@ -335,7 +492,12 @@ void RTPSender::OnReceivedAckOnRtxSsrc(
 void RTPSender::OnReceivedNack(
     const std::vector<uint16_t>& nack_sequence_numbers,
     int64_t avg_rtt) {
-  packet_history_->SetRtt(TimeDelta::Millis(5 + avg_rtt));
+  const int64_t clamped_avg_rtt = std::max<int64_t>(avg_rtt, 0);
+  {
+    MutexLock lock(&send_mutex_);
+    last_avg_rtt_ = TimeDelta::Millis(clamped_avg_rtt);
+  }
+  packet_history_->SetRtt(TimeDelta::Millis(5 + clamped_avg_rtt));
   for (uint16_t seq_no : nack_sequence_numbers) {
     const int32_t bytes_sent = ReSendPacket(seq_no);
     if (bytes_sent < 0) {

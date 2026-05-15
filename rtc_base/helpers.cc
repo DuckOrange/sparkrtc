@@ -95,8 +95,12 @@ RandomGenerator& Rng() {
 }  // namespace
 
 static bool g_enable_mae = true;
-static bool g_enable_adaptive_frame_drop = false;
 static bool g_disable_frame_drop = true;
+static bool g_enable_deadline_aware_rtx = false;
+static int g_target_latency_ms = 180;
+static int g_late_rtx_guard_ms = 20;
+static int g_important_packet_extra_slack_ms = 40;
+static int g_experiment_packet_loss_percent = 0;
 
 bool GetEnableMAE() {
   return g_enable_mae;
@@ -106,20 +110,52 @@ void SetEnableMAE(bool enable_mae) {
   g_enable_mae = enable_mae;
 }
 
-bool GetEnableAdaptiveFrameDrop() {
-  return g_enable_adaptive_frame_drop;
-}
-
-void SetEnableAdaptiveFrameDrop(bool enable_adaptive_frame_drop) {
-  g_enable_adaptive_frame_drop = enable_adaptive_frame_drop;
-}
-
 bool GetDisableFrameDrop() {
   return g_disable_frame_drop;
 }
 
 void SetDisableFrameDrop(bool disable_frame_drop) {
   g_disable_frame_drop = disable_frame_drop;
+}
+
+bool GetEnableDeadlineAwareRtx() {
+  return g_enable_deadline_aware_rtx;
+}
+
+void SetEnableDeadlineAwareRtx(bool enable_deadline_aware_rtx) {
+  g_enable_deadline_aware_rtx = enable_deadline_aware_rtx;
+}
+
+int GetTargetLatencyMs() {
+  return g_target_latency_ms;
+}
+
+void SetTargetLatencyMs(int target_latency_ms) {
+  g_target_latency_ms = target_latency_ms;
+}
+
+int GetLateRtxGuardMs() {
+  return g_late_rtx_guard_ms;
+}
+
+void SetLateRtxGuardMs(int late_rtx_guard_ms) {
+  g_late_rtx_guard_ms = late_rtx_guard_ms;
+}
+
+int GetImportantPacketExtraSlackMs() {
+  return g_important_packet_extra_slack_ms;
+}
+
+void SetImportantPacketExtraSlackMs(int important_packet_extra_slack_ms) {
+  g_important_packet_extra_slack_ms = important_packet_extra_slack_ms;
+}
+
+int GetExperimentPacketLossPercent() {
+  return g_experiment_packet_loss_percent;
+}
+
+void SetExperimentPacketLossPercent(int experiment_packet_loss_percent) {
+  g_experiment_packet_loss_percent = experiment_packet_loss_percent;
 }
 
 void SetDefaultRandomGenerator() {

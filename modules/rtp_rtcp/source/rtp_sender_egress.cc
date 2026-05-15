@@ -18,6 +18,7 @@
 #include "absl/strings/match.h"
 #include "api/units/timestamp.h"
 #include "logging/rtc_event_log/events/rtc_event_rtp_packet_outgoing.h"
+#include "rtc_base/helpers.h"
 #include "rtc_base/logging.h"
 
 namespace webrtc {
@@ -26,6 +27,26 @@ constexpr uint32_t kTimestampTicksPerMs = 90;
 constexpr TimeDelta kBitrateStatisticsWindow = TimeDelta::Seconds(1);
 constexpr size_t kRtpSequenceNumberMapMaxEntries = 1 << 13;
 constexpr TimeDelta kUpdateInterval = kBitrateStatisticsWindow;
+
+bool ShouldDropExperimentPacket(const RtpPacketToSend& packet) {
+  const int loss_percent = rtc::GetExperimentPacketLossPercent();
+  if (loss_percent <= 0) {
+    return false;
+  }
+  if (loss_percent >= 100) {
+    return packet.packet_type() == RtpPacketMediaType::kVideo &&
+           !packet.is_key_frame() && !packet.is_first_packet_of_frame();
+  }
+  if (packet.packet_type() != RtpPacketMediaType::kVideo) {
+    return false;
+  }
+  if (packet.is_key_frame() || packet.is_first_packet_of_frame()) {
+    return false;
+  }
+  const uint32_t hashed_bucket =
+      (static_cast<uint32_t>(packet.SequenceNumber()) * 2654435761u) % 100u;
+  return hashed_bucket < static_cast<uint32_t>(loss_percent);
+}
 }  // namespace
 
 RtpSenderEgress::NonPacedPacketSender::NonPacedPacketSender(
@@ -267,7 +288,17 @@ void RtpSenderEgress::CompleteSendPacket(const Packet& compound_packet,
   }
   options.batchable = enable_send_packet_batching_ && !is_audio_;
   options.last_packet_in_batch = last_in_batch;
-  const bool send_success = SendPacketToNetwork(*packet, options, pacing_info);
+  bool send_success = false;
+  if (ShouldDropExperimentPacket(*packet)) {
+    RTC_LOG(LS_INFO) << "ExperimentPacketLoss drop seq="
+                     << packet->SequenceNumber()
+                     << " loss_percent="
+                     << rtc::GetExperimentPacketLossPercent()
+                     << " timestamp=" << packet->Timestamp();
+    send_success = true;
+  } else {
+    send_success = SendPacketToNetwork(*packet, options, pacing_info);
+  }
 
   // Put packet in retransmission history or update pending status even if
   // actual sending fails.

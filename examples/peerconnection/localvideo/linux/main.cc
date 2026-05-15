@@ -39,8 +39,11 @@ double local_codec_choose;
 bool is_sender = false;
 bool is_GUI = false;
 bool enable_mae = true;
-bool enable_adaptive_frame_drop = false;
 bool disable_frame_drop = true;
+bool enable_deadline_aware_rtx = false;
+int target_latency_ms = 180;
+int late_rtx_guard_ms = 20;
+int important_packet_extra_slack_ms = 40;
 class CustomSocketServer : public rtc::PhysicalSocketServer {
  public:
   explicit CustomSocketServer(GtkMainWnd* wnd)
@@ -117,11 +120,6 @@ class CustomSocketServerNoGUi : public rtc::PhysicalSocketServer {
 int main(int argc, char* argv[]) {
   absl::ParseCommandLine(argc, argv);
 
-  rtc::LogMessage::LogTimestamps(true);
-  rtc::LogMessage::LogThreads(true);
-  rtc::LogMessage::LogToDebug(rtc::LS_INFO);
-  rtc::LogMessage::SetLogToStderr(true);
-
   // InitFieldTrialsFromString stores the char*, so the char array must outlive
   // the application.
   const std::string forced_field_trials =
@@ -142,15 +140,37 @@ int main(int argc, char* argv[]) {
   local_video_width = absl::GetFlag(FLAGS_width);
   local_video_height = absl::GetFlag(FLAGS_height);
   local_video_fps = absl::GetFlag(FLAGS_fps);
+  local_codec_choose = absl::GetFlag(FLAGS_codec_choose);
   is_GUI = absl::GetFlag(FLAGS_gui);
   enable_mae = absl::GetFlag(FLAGS_enable_mae);
-  enable_adaptive_frame_drop =
-      absl::GetFlag(FLAGS_enable_adaptive_frame_drop);
   disable_frame_drop = absl::GetFlag(FLAGS_disable_frame_drop);
+  enable_deadline_aware_rtx =
+      absl::GetFlag(FLAGS_enable_deadline_aware_rtx);
+  target_latency_ms = absl::GetFlag(FLAGS_target_latency_ms);
+  late_rtx_guard_ms = absl::GetFlag(FLAGS_late_rtx_guard_ms);
+  important_packet_extra_slack_ms =
+      absl::GetFlag(FLAGS_important_packet_extra_slack_ms);
+  int experiment_packet_loss_percent =
+      absl::GetFlag(FLAGS_experiment_packet_loss_percent);
 
   rtc::SetEnableMAE(enable_mae);
-  rtc::SetEnableAdaptiveFrameDrop(enable_adaptive_frame_drop);
   rtc::SetDisableFrameDrop(disable_frame_drop);
+  rtc::SetEnableDeadlineAwareRtx(enable_deadline_aware_rtx);
+  rtc::SetTargetLatencyMs(target_latency_ms);
+  rtc::SetLateRtxGuardMs(late_rtx_guard_ms);
+  rtc::SetImportantPacketExtraSlackMs(important_packet_extra_slack_ms);
+  rtc::SetExperimentPacketLossPercent(experiment_packet_loss_percent);
+
+  RTC_LOG(LS_INFO)
+      << "Codec config codec_choose=" << local_codec_choose;
+  RTC_LOG(LS_INFO)
+      << "DeadlineAwareRTX config enabled=" << enable_deadline_aware_rtx
+      << " target_latency_ms=" << target_latency_ms
+      << " late_rtx_guard_ms=" << late_rtx_guard_ms
+      << " important_packet_extra_slack_ms="
+      << important_packet_extra_slack_ms
+      << " experiment_packet_loss_percent="
+      << experiment_packet_loss_percent;
 
   bool autocall = false;
   if (local_video_filename != "NONE") {

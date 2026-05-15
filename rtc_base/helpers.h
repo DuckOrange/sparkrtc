@@ -89,10 +89,18 @@ double GetNextMovingAverage(double prev_average, double cur, double ratio);
 
 bool GetEnableMAE();
 void SetEnableMAE(bool enable);
-bool GetEnableAdaptiveFrameDrop();
-void SetEnableAdaptiveFrameDrop(bool enable);
 bool GetDisableFrameDrop();
 void SetDisableFrameDrop(bool disable);
+bool GetEnableDeadlineAwareRtx();
+void SetEnableDeadlineAwareRtx(bool enable);
+int GetTargetLatencyMs();
+void SetTargetLatencyMs(int target_latency_ms);
+int GetLateRtxGuardMs();
+void SetLateRtxGuardMs(int late_rtx_guard_ms);
+int GetImportantPacketExtraSlackMs();
+void SetImportantPacketExtraSlackMs(int important_packet_extra_slack_ms);
+int GetExperimentPacketLossPercent();
+void SetExperimentPacketLossPercent(int experiment_packet_loss_percent);
 
 }  // namespace rtc
 
